@@ -69,8 +69,10 @@ impl ToolRegistry {
     }
 }
 
-impl<'a> From<&'a crate::config::Config> for ToolRegistry {
-    fn from(config: &'a crate::config::Config) -> Self {
-        ToolRegistry::new(super::default_tools(config))
+impl ToolRegistry {
+    /// The tools of the app (see [`default_tools`](super::default_tools)),
+    /// in the frames of `ctx`
+    pub fn with_defaults(config: &crate::config::Config, ctx: &egui::Context) -> Self {
+        Self::new(super::default_tools(config, ctx))
     }
 }

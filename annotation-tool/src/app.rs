@@ -2,17 +2,23 @@ use std::io;
 
 use crate::storage::Storage;
 use egui::{self, InnerResponse, UiBuilder};
-use imanot::{AsyncRefTask, AsyncTask, ImageData, ImageViewerInteraction, State, Tools};
+use imanot::{
+    AsyncRefTask, AsyncTask, ImageData, ImageState, ImageViewerInteraction, State, Tools,
+    gpu::{ImageShaders, Shader},
+};
 
 use image_selector::ImageSelector;
+use rainbow::RainbowShader;
 use tools::ToolRegistry;
 
 mod config;
+mod export;
 mod image_selector;
 mod mask_generator;
 mod menu;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+mod rainbow;
 mod tools;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -33,14 +39,14 @@ compile_error!("Enable a renderer: the `glow` or `wgpu` feature");
 fn new_state(cc: &eframe::CreationContext<'_>, tools: Tools) -> State {
     #[cfg(feature = "glow")]
     if cc.gl.is_some() {
-        return State::new::<imanot::gpu::Glow>(tools);
+        return State::new::<imanot::gpu::Glow>(&cc.egui_ctx, tools);
     }
     #[cfg(feature = "wgpu")]
     if let Some(render_state) = &cc.wgpu_render_state {
         // Has to match eframe's configuration of egui's renderer. The app
         // keeps eframe's defaults: no multisampling, no depth buffer.
         imanot::gpu::Wgpu::register(render_state, &eframe::egui_wgpu::RendererOptions::default());
-        return State::new::<imanot::gpu::Wgpu>(tools);
+        return State::new::<imanot::gpu::Wgpu>(&cc.egui_ctx, tools);
     }
     unreachable!("eframe renders with glow or wgpu")
 }
@@ -54,6 +60,7 @@ pub(crate) struct ImageViewerApp {
     tool_registry: ToolRegistry,
     save_job: AsyncRefTask<Result<(), String>>,
     mask_generator: MaskGenerator,
+    exporter: export::Exporter,
 }
 impl ImageViewerApp {
     pub fn new(
@@ -63,10 +70,14 @@ impl ImageViewerApp {
         mask_generator: MaskGenerator,
     ) -> Self {
         let url_loader = Some(AsyncTask::new(storage.list_images()));
-        let state = new_state(
+        let mut state = new_state(
             cc,
             Tools::new(tool_registry.new_primary(), tool_registry.new_secondary()),
         );
+        // After imanot's own shaders: gray images are drawn gray, unless the
+        // user picks the rainbow
+
+        state.shaders.add(Shader::new(RainbowShader));
 
         Self {
             storage,
@@ -76,7 +87,47 @@ impl ImageViewerApp {
             tool_registry,
             save_job: AsyncRefTask::new_ready(Ok(())),
             mask_generator,
+            exporter: export::Exporter::default(),
         }
+    }
+
+    /// Picks the shader drawing the shown image (if there is a choice), which
+    /// is remembered for further images alike, and shows its settings (e.g.
+    /// the limits of the gray shader)
+    fn shader_ui(&mut self, ui: &mut egui::Ui) {
+        let ImageState::Loaded(loaded) = &self.state.image_state else {
+            return;
+        };
+        let image = &loaded.image.original;
+        let shaders = &mut self.state.shaders;
+        ui.horizontal(|ui| {
+            if shaders.supporting(image).nth(1).is_some() {
+                shader_choice(shaders, ui, image);
+            }
+            if let Some((_, settings)) = shaders.settings(image) {
+                settings.ui(ui, image);
+            }
+        });
+    }
+}
+
+fn shader_choice(shaders: &mut ImageShaders, ui: &mut egui::Ui, image: &imanot::LoadedImage) {
+    let Some(chosen) = shaders.chosen(image) else {
+        return;
+    };
+    let (chosen_id, chosen_name) = (chosen.id(), chosen.name().to_owned());
+    let mut selected = chosen_id;
+    egui::ComboBox::from_label("Shader")
+        .selected_text(chosen_name)
+        .show_ui(ui, |ui| {
+            for shader in shaders.supporting(image) {
+                ui.selectable_value(&mut selected, shader.id(), shader.name());
+            }
+        })
+        .response
+        .on_hover_text(format!("Draws images of {}", image.describe()));
+    if selected != chosen_id {
+        shaders.choose(image, selected);
     }
 }
 
@@ -104,6 +155,7 @@ impl eframe::App for ImageViewerApp {
 
         ui.heading("Image pixel selector");
         self.menu_ui(ui);
+        self.shader_ui(ui);
         self.selector.update();
 
         let response = ui.reserve_bottom_space(80., |ui| self.state.ui(ui));
@@ -120,7 +172,19 @@ impl eframe::App for ImageViewerApp {
             ));
 
             if let Some((x, y)) = cursor_image_pos {
-                ui.label(format!("Pixel Coordinates: ({}, {})", x, y,));
+                // Comma separated, e.g. `12, 34, 56` for RGB
+                let values = match &self.state.image_state {
+                    ImageState::Loaded(loaded) => u32::try_from(x)
+                        .ok()
+                        .zip(u32::try_from(y).ok())
+                        .and_then(|(x, y)| loaded.image.original.pixel(x, y))
+                        .map(|values| format!(": {values}")),
+                    _ => None,
+                };
+                ui.label(format!(
+                    "Pixel ({x}, {y}){}",
+                    values.as_deref().unwrap_or_default()
+                ));
             }
         }
     }

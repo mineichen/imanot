@@ -1,7 +1,4 @@
-use egui::{
-    self, ImageSource, InnerResponse, Pos2, Rect, Sense, TextureOptions, Vec2,
-    load::{SizedTexture, TexturePoll},
-};
+use egui::{self, InnerResponse, Rect, Sense, Vec2};
 
 use crate::ImagePainter;
 
@@ -108,61 +105,31 @@ impl ImageViewer {
         (min_pan, Vec2::splat(1.0) - min_pan)
     }
 
+    /// Lays out an image of `image_size` pixels (`None` without an image) in
+    /// the available space and handles the interaction with it. Drawing the
+    /// image is up to the caller: [`ImageViewerInteraction::image_painter`]
+    /// knows where it is.
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
-        sources: impl Iterator<Item = ImageSource<'static>>,
+        image_size: Option<Vec2>,
         sense: Option<Sense>,
     ) -> InnerResponse<Option<ImageViewerInteraction>> {
-        let available_size = ui.available_size();
         let viewport_rect = ui.available_rect_before_wrap();
 
-        let mut iter = sources.map(|i| {
-            egui::Image::new(i)
-                .maintain_aspect_ratio(true)
-                // Important for Texture-ImageSources
-                .fit_to_exact_size(available_size)
-                .texture_options(TextureOptions {
-                    magnification: egui::TextureFilter::Nearest,
-                    ..Default::default()
-                })
-        });
-        fn next_loaded(
-            iter: impl Iterator<Item = egui::Image<'static>>,
-            ui: &egui::Ui,
-        ) -> Option<(SizedTexture, egui::Image<'static>)> {
-            iter.filter_map(|image| {
-                let tlr = image.load_for_size(ui.ctx(), ui.available_size());
-                match tlr {
-                    Ok(TexturePoll::Ready { texture }) => Some((texture, image)),
-                    _ => None,
-                }
-            })
-            .next()
-        }
-
-        let Some((first_texture, _image)) = next_loaded(&mut iter, ui) else {
+        let Some(original_image_size) = image_size.filter(|size| size.x > 0.0 && size.y > 0.0)
+        else {
             return InnerResponse {
                 inner: None,
                 response: ui.response(),
             };
         };
 
-        let original_image_size = first_texture.size;
         let my_sense = Sense::hover().union(Sense::drag());
         let combined_sense = sense.map(|s| s.union(my_sense)).unwrap_or(my_sense);
 
         let response = ui.allocate_rect(viewport_rect, combined_sense);
         let p = ui.painter().with_clip_rect(viewport_rect);
-        // p.rect(
-        //     viewport_rect,
-        //     10.0,
-        //     egui::Color32::WHITE,
-        //     egui::Stroke::NONE,
-        //     egui::StrokeKind::Inside,
-        // );
-
-        let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
 
         // Compute scale so that at zoom=1.0 the whole image fits the viewport (letterboxed/pillarboxed)
         let viewport_size = viewport_rect.size();
@@ -220,16 +187,6 @@ impl ImageViewer {
 
         let image_rect_unclipped =
             Rect::from_min_size(viewport_rect.min + pixel_offset, image_size_px);
-
-        p.image(
-            first_texture.id,
-            image_rect_unclipped,
-            uv,
-            egui::Color32::WHITE,
-        );
-        while let Some((texture, _)) = next_loaded(&mut iter, ui) {
-            p.image(texture.id, image_rect_unclipped, uv, egui::Color32::WHITE);
-        }
 
         let image_painter = ImagePainter::new(p, image_rect_unclipped, render_scale);
 

@@ -15,7 +15,7 @@ pub use storage::in_memory::InMemoryStorage;
 
 type ImageCallbackMap = Vec<(
     String,
-    Box<dyn Fn(&image::DynamicImage) -> Vec<imanot::PixelArea>>,
+    Box<dyn Fn(&imanot::DynamicImage) -> Vec<imanot::PixelArea>>,
 )>;
 
 #[derive(Debug)]

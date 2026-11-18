@@ -87,7 +87,7 @@ pub(crate) fn hit_test(
     if lu.abs() > frame.half.x.abs() || lv.abs() > frame.half.y.abs() {
         return HoverGesture::None;
     }
-    let (w, h) = ctx.image.image.adjust.dimensions();
+    let (w, h) = ctx.image.image.original.dimensions();
     // Continuous image extent: from the image origin (0, 0) to the last
     // pixel's bottom-right corner. `Rect::contains` is half-open on the
     // max side, matching the pixel coverage convention.

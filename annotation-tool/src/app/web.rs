@@ -33,7 +33,7 @@ pub fn run_web(mappers: ImageCallbackMap) {
                     let mut app = crate::app::ImageViewerApp::new(
                         cc,
                         Box::new(crate::InMemoryStorage::chessboard()),
-                        ToolRegistry::from(&Config::default()),
+                        ToolRegistry::with_defaults(&Config::default(), &cc.egui_ctx),
                         super::MaskGenerator::new(mappers),
                     );
                     app.state.cursor_image.enable_web(canvas);

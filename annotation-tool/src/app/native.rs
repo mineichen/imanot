@@ -39,7 +39,7 @@ pub fn run_native(mappers: ImageCallbackMap) -> Result<(), eframe::Error> {
             Ok(Box::new(ImageViewerApp::new(
                 cc,
                 Box::new(crate::FileStorage::new(image_dir)),
-                ToolRegistry::from(&config),
+                ToolRegistry::with_defaults(&config, &cc.egui_ctx),
                 super::MaskGenerator::new(mappers),
             )))
         }),

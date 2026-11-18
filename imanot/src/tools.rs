@@ -1,36 +1,64 @@
-use crate::{ImageLoadOk, PanTool, Tool};
+use crate::{ImageLoadOk, PanTool, Tool, gpu::DisplayReader};
 
 /// Core tool management without UI concerns.
 ///
 /// Holds one tool per slot (primary/secondary). Tools are plain values: they
 /// are created without an image and keep their state and configuration when
 /// the image changes. They are told about every new image through
-/// [`Tool::update_image`], whether they are the active one or not.
+/// [`Tool::update_image`], and about every change of how it is displayed
+/// through [`Tool::display_changed`], whether they are the active one or not.
 /// The registry of available tools and their display names lives in the
 /// embedding application.
 pub struct Tools {
-    primary: Box<dyn Tool>,
-    secondary: Box<dyn Tool>,
+    primary: Slot,
+    secondary: Slot,
+}
+
+/// A tool, and whether it's yet to be told about the display
+struct Slot {
+    tool: Box<dyn Tool>,
+    /// Set while an image is shown: told by the next frame
+    display_unknown: bool,
+}
+
+impl Slot {
+    fn new(tool: Box<dyn Tool>) -> Self {
+        Self {
+            tool,
+            display_unknown: false,
+        }
+    }
+
+    /// Tells the tool about `display` if it changed, or the tool doesn't
+    /// know it yet
+    fn display_changed(&mut self, display: &DisplayReader, changed: bool) {
+        let unknown = std::mem::take(&mut self.display_unknown);
+        if changed || unknown {
+            self.tool.display_changed(display);
+        }
+    }
 }
 
 pub struct ToolHandle<'a> {
-    tool: &'a mut Box<dyn Tool>,
+    slot: &'a mut Slot,
 }
 
 impl<'a> ToolHandle<'a> {
     /// Replaces the slot's tool. If an image is already shown, the new tool
-    /// receives it through [`Tool::update_image`] right away, otherwise with
-    /// the first image that is shown.
+    /// receives it through [`Tool::update_image`] right away, and through
+    /// [`Tool::display_changed`] with the next frame. Otherwise it gets both
+    /// with the first image that is shown.
     pub fn set(&mut self, tool: Box<dyn Tool>, img: Option<&ImageLoadOk>) {
         log::info!("[tools] tool set, image already shown: {}", img.is_some());
-        *self.tool = tool;
+        self.slot.tool = tool;
+        self.slot.display_unknown = img.is_some();
         if let Some(img) = img {
-            self.tool.update_image(img);
+            self.slot.tool.update_image(img);
         }
     }
 
     pub fn tool(&mut self) -> &mut dyn Tool {
-        &mut **self.tool
+        &mut *self.slot.tool
     }
 }
 
@@ -44,13 +72,23 @@ impl Tools {
     /// Create a new Tools instance with the given primary and secondary tools.
     /// They get their first image through [`Tool::update_image`] once one is shown.
     pub fn new(primary: Box<dyn Tool>, secondary: Box<dyn Tool>) -> Self {
-        Self { primary, secondary }
+        Self {
+            primary: Slot::new(primary),
+            secondary: Slot::new(secondary),
+        }
     }
 
     /// Hands a newly shown image to both tools, the active and the inactive one.
     pub(crate) fn update_image(&mut self, i: &ImageLoadOk) {
-        self.primary.update_image(i);
-        self.secondary.update_image(i);
+        self.primary.tool.update_image(i);
+        self.secondary.tool.update_image(i);
+    }
+
+    /// Tells both tools about `display` if it `changed` (see
+    /// [`Tool::display_changed`]), and those set since the last frame anyway
+    pub(crate) fn display_changed(&mut self, display: &DisplayReader, changed: bool) {
+        self.primary.display_changed(display, changed);
+        self.secondary.display_changed(display, changed);
     }
 
     pub fn primary(&mut self) -> ToolHandle<'_> {
@@ -64,10 +102,10 @@ impl Tools {
     pub fn handles(&mut self) -> [ToolHandle<'_>; 2] {
         [
             ToolHandle {
-                tool: &mut self.primary,
+                slot: &mut self.primary,
             },
             ToolHandle {
-                tool: &mut self.secondary,
+                slot: &mut self.secondary,
             },
         ]
     }

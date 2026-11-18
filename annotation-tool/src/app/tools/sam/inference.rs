@@ -9,8 +9,6 @@ use itertools::Itertools;
 use ndarray::{Array, ArrayBase, Dim, IxDynImpl, OwnedRepr};
 use ort::value::{TensorValueType, Value};
 
-use super::RgbImageInterleaved;
-
 impl From<TryFromIntError> for InferenceError {
     fn from(value: TryFromIntError) -> Self {
         Self::Other(Arc::new(value))
@@ -29,20 +27,13 @@ pub enum InferenceError {
     UnexpectedOutput(String),
 }
 
-pub(super) fn prepare_image_input(
-    img: &RgbImageInterleaved<u8>,
-) -> Result<SamInputData, InferenceError> {
-    let (original_width, original_height) = img.dimensions();
-    // Convert RgbImageInterleaved to DynamicImage for proper resizing
-    let (width, height) = (original_width.get(), original_height.get());
-    let pixels = img.buffer_flat();
-    let rgb_image = image::RgbImage::from_raw(width, height, pixels.to_vec()).ok_or_else(|| {
-        InferenceError::Other(Arc::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Failed to create RgbImage",
-        )))
-    })?;
-    let dynamic_img = DynamicImage::ImageRgb8(rgb_image);
+pub(super) fn prepare_image_input(img: image::RgbImage) -> Result<SamInputData, InferenceError> {
+    let (original_width, original_height) = (
+        NonZeroU32::try_from(img.width())?,
+        NonZeroU32::try_from(img.height())?,
+    );
+    // For proper resizing, without copying the pixels
+    let dynamic_img = DynamicImage::ImageRgb8(img);
 
     // Resize using the same method as the original code
     let img_resized = dynamic_img.resize(1024, 1024, FilterType::CatmullRom);

@@ -19,7 +19,7 @@ pub use cursor_image::*;
 pub use geometry::*;
 pub use image_state::*;
 pub use image_utils::*;
-pub use imbuf::Image;
+pub use imbuf::{DynamicImage, Image};
 pub use state::*;
 
 pub use mask::*;
@@ -28,6 +28,7 @@ pub use tool::*;
 pub use tools::*;
 pub use viewer::*;
 
+#[cfg(test)]
 type RgbImageInterleaved<T> = Image<[T; 3], 1>;
 type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
@@ -61,6 +62,8 @@ pub enum HistoryStrategy {
 #[non_exhaustive]
 pub struct ImageData {
     pub id: ImageId,
+    /// Its `original` is shown by the shader chosen for it,
+    /// see [`State::shaders`](crate::State::shaders).
     pub image: ImageLoadOk,
     pub masks: PixelAreaStack,
     pub history_strategy: HistoryStrategy,
@@ -69,13 +72,13 @@ pub struct ImageData {
 impl ImageData {
     pub fn new(
         id: ImageId,
-        image: ImageLoadOk,
+        image: impl Into<ImageLoadOk>,
         masks: PixelAreaStack,
         history_strategy: HistoryStrategy,
     ) -> Self {
         Self {
             id,
-            image,
+            image: image.into(),
             masks,
             history_strategy,
         }
@@ -88,7 +91,9 @@ impl ImageData {
                 let width = const { NonZeroU32::new(400).expect("400 is not zero") };
                 let height = const { NonZeroU32::new(400).expect("400 is not zero") };
                 let square_size = width.get() / 8;
-                let (color_1, color_2) = if i == 0 { (0, 255) } else { (255, 0) };
+                // Typed: any pixel type converts into the image, the
+                // literals would be `i32`
+                let (color_1, color_2): (u8, u8) = if i == 0 { (0, 255) } else { (255, 0) };
 
                 let image_data = (0..height.get())
                     .flat_map(|y| {
@@ -97,18 +102,33 @@ impl ImageData {
                             let square_y = y / square_size;
                             let is_white = (square_x + square_y) % 2 == 0;
                             let color = if is_white { color_1 } else { color_2 };
-                            [color, color, color]
+                            color
                         })
                     })
                     .collect();
-                let buffer = RgbImageInterleaved::new_arc(image_data, width, height)
+                let buffer = Image::<u8, 1>::new_arc(image_data, width, height)
                     .expect("Buffer matches dimensions");
-                ImageLoadOk {
-                    original: crate::image_utils::OriginalImage::Rgb8(buffer.clone()),
-                    adjust: buffer,
-                }
+                ImageLoadOk::new(buffer)
             },
             history_strategy: HistoryStrategy::Reset,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shown by the gray shader: of `u8`, not of what integer literals
+    /// default to
+    #[test]
+    fn chessboards_are_luma8() {
+        for data in ImageData::chessboard() {
+            let image = &data.image.original;
+            assert_eq!(image.len(), 1, "{}", image.describe());
+            let channel = image.first();
+            assert_eq!(channel.type_hint(), "u8", "{}", image.describe());
+            assert_eq!(channel.pixel_layout().elements.get(), 1);
+        }
     }
 }

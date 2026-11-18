@@ -14,9 +14,10 @@ egui-wgpu = { version = "0.36", default-features = false }
 emath = "0.36"
 euclid = "0.22"
 fixed = "1"
-futures-core = "0.3"
-image-0_25 = { package = "image", version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false }
 imbuf = "0.4"
+imbuf-image = "0.1"
+imbuf-tiff = "0.1"
 imask = { git = "https://github.com/mineichen/imask.git" }
 itertools = "0.15"
 log = "0.4"
@@ -28,6 +29,8 @@ serde = { version = "1" }
 
 [patch.crates-io]
 imbuf = { path = "../imbuf/imbuf" }
+imbuf-image = { path = "../imbuf/imbuf-image" }
+imbuf-tiff = { path = "../imbuf/imbuf-tiff" }
 
 
 [workspace.lints.clippy]
@@ -76,5 +79,5 @@ unneeded_field_pattern = "warn"
 unused_result_ok = "warn"
 unwrap_used = "warn"
 verbose_file_reads = "warn"
-wildcard-imports = "warn"
+wildcard_imports = "warn"
 wildcard_dependencies = "warn"

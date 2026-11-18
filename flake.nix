@@ -37,6 +37,8 @@
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
             pkgs.wayland
             pkgs.libxkbcommon
+            # The file dialog (rfd) talks to the XDG desktop portal by it
+            pkgs.dbus.lib
             onnxruntime
             pkgs.stdenv.cc.cc.lib
           ];
@@ -54,6 +56,8 @@
           pkgs.mesa
           onnxruntime
           pkgs.pkg-config
+          # The file dialog (rfd) without an XDG desktop portal, e.g. on WSL
+          pkgs.zenity
         ];
 
         greet = ''
@@ -187,6 +191,13 @@
                 onnxruntime
                 pkgs.stdenv.cc.cc.lib
               ]}:\$LD_LIBRARY_PATH
+
+              # WSL: Mesa's d3d12 driver draws with the GPU of Windows, which
+              # needs WSL's own libraries. Without, Mesa draws on the CPU.
+              if [ -d /usr/lib/wsl/lib ]; then
+                export LD_LIBRARY_PATH=/usr/lib/wsl/lib:\$LD_LIBRARY_PATH
+                export GALLIUM_DRIVER=''${GALLIUM_DRIVER:-d3d12}
+              fi
 
               export RUST_BACKTRACE=1
               export RUST_LOG=''${RUST_LOG:-imanot=debug}

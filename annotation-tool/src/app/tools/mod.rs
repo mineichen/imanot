@@ -10,8 +10,12 @@ mod sam;
 
 pub use registry::{ToolFactory, ToolRegistry};
 
+/// The tools of the app, those needing frames run in `ctx`
 #[allow(unused_variables)]
-pub fn default_tools(config: &crate::config::Config) -> Vec<(String, ToolFactory)> {
+pub fn default_tools(
+    config: &crate::config::Config,
+    ctx: &egui::Context,
+) -> Vec<(String, ToolFactory)> {
     #[cfg(feature = "sam")]
     let session = {
         eprintln!(
@@ -33,10 +37,10 @@ pub fn default_tools(config: &crate::config::Config) -> Vec<(String, ToolFactory
         ("Pan".to_string(), creator(PanTool::default)),
         ("Pan2".to_string(), creator(PanTool::default)),
         #[cfg(feature = "sam")]
-        (
-            "SAM".to_string(),
-            creator(move || sam::SamTool::new(session.clone())),
-        ),
+        ("SAM".to_string(), {
+            let ctx = ctx.clone();
+            creator(move || sam::SamTool::new(session.clone(), ctx.clone()))
+        }),
         ("Rect".to_string(), creator(RectTool::default)),
         (
             "PanDrag".to_string(),

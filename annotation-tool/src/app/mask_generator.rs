@@ -1,5 +1,5 @@
 use egui::ComboBox;
-use imanot::OriginalImage;
+use imanot::LoadedImage;
 use imask::SortedRanges;
 
 use crate::ImageCallbackMap;
@@ -16,7 +16,7 @@ impl MaskGenerator {
 
     pub(super) fn ui(
         &mut self,
-        image: &OriginalImage,
+        image: &LoadedImage,
         ui: &mut egui::Ui,
     ) -> Option<Vec<SortedRanges<u32>>> {
         if !self.map.is_empty() {
@@ -28,8 +28,12 @@ impl MaskGenerator {
             if let (true, Some((_, algo))) =
                 (ui.button("annotate").clicked(), self.map.get_mut(self.pos))
             {
-                let dyn_img = image.to_dynamic_image();
-                return Some(algo(&dyn_img).into_iter().map(|x| x.pixels).collect());
+                return Some(
+                    algo(image.dynamic_image())
+                        .into_iter()
+                        .map(|x| x.pixels)
+                        .collect(),
+                );
             }
         }
         None

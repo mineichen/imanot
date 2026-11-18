@@ -148,7 +148,7 @@ impl DragToolSettings {
         }
 
         let img_roi = {
-            let (w, h) = ctx.image.image.adjust.dimensions();
+            let (w, h) = ctx.image.image.original.dimensions();
             Roi::from_dimensions(w, h)
         };
         let pointer_screen = ctx
@@ -402,7 +402,7 @@ mod tests {
         Ok(())
     }
 
-    fn image_with_width(width: u32) -> crate::ImageLoadOk {
+    fn image_with_width(width: u32) -> ImageLoadOk {
         let width = NonZeroU32::new(width).expect("Width is not zero");
         let buffer = crate::RgbImageInterleaved::new_arc(
             vec![[0u8; 3]; width.get() as usize].into(),
@@ -410,10 +410,7 @@ mod tests {
             NonZeroU32::MIN,
         )
         .expect("Buffer matches dimensions");
-        crate::ImageLoadOk {
-            original: crate::OriginalImage::Rgb8(buffer.clone()),
-            adjust: buffer,
-        }
+        ImageLoadOk::new(buffer)
     }
 
     #[test]

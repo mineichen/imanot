@@ -90,8 +90,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        HistoryStrategy, ImageData, ImageId, ImageLoadOk, ImageState, OriginalImage, PanTool,
-        PixelAreaStack, RgbImageInterleaved, State, Tools,
+        HistoryStrategy, ImageData, ImageId, ImageLoadOk, ImageState, PanTool, PixelAreaStack,
+        RgbImageInterleaved, State, Tools,
     };
 
     /// A real [`RectTool`] which also tells where the image is drawn on screen
@@ -119,24 +119,24 @@ mod tests {
         let buffer = RgbImageInterleaved::new_arc(vec![[0u8; 3]; 60 * 100].into(), width, height)
             .expect("Buffer matches dimensions");
         let image_rect = Arc::new(Mutex::new(None));
-        let mut state = State::new::<crate::gpu::Headless>(Tools::new(
-            Box::new(PlacementSpy {
-                rect: RectTool::default(),
-                image_rect: image_rect.clone(),
-            }),
-            Box::new(PanTool::default()),
-        ));
+        let egui = egui::Context::default();
+        let mut state = State::new::<crate::gpu::Headless>(
+            &egui,
+            Tools::new(
+                Box::new(PlacementSpy {
+                    rect: RectTool::default(),
+                    image_rect: image_rect.clone(),
+                }),
+                Box::new(PanTool::default()),
+            ),
+        );
         state.set_image(ImageData::new(
             ImageId::from("a"),
-            ImageLoadOk {
-                original: OriginalImage::Rgb8(buffer.clone()),
-                adjust: buffer,
-            },
+            ImageLoadOk::new(buffer),
             PixelAreaStack::default(),
             HistoryStrategy::Reset,
         ));
 
-        let egui = egui::Context::default();
         let mut frame = |events: Vec<egui::Event>| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

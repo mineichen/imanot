@@ -3,8 +3,12 @@ use egui::{InnerResponse, Sense};
 use crate::{
     CursorImage, CursorImageSystem, HistoryStrategy, ImageData, ImageState, ImageStateLoaded,
     ImageViewer, ImageViewerInteraction, Tools,
-    gpu::{GpuBackend, GpuMasks, MaskPainter},
+    gpu::{DisplayReader, GpuBackend, ImageShaders},
 };
+
+mod drawing;
+
+use drawing::{Drawing, Slots};
 
 /// State container for handling tool interactions with the image viewer.
 /// Contains all the necessary components to process tool events and render tools on the image.
@@ -21,8 +25,14 @@ use crate::{
 /// processed (no texture, masks or tools) until the hold is over.
 ///
 /// A taken-over image is painted by the next frame, which `ui` requests. The
-/// textures it replaces are only released after the frame that still
-/// references them has been painted.
+/// texture it replaces is only released after the frame that still
+/// references it has been painted.
+///
+/// # Drawing the image
+///
+/// The pixels go to the GPU as they are, an [`ImageShader`](crate::gpu::ImageShader)
+/// chosen for the image draws them.
+/// See [`State::shaders`] to add shaders and to choose another one.
 ///
 /// # Reacting to the image becoming visible
 ///
@@ -39,14 +49,18 @@ pub struct State {
     pub tools: Tools,
     pub cursor_image: CursorImageSystem,
     pub config: StateConfig,
+    /// The shaders drawing images, and which one draws which images.
+    /// [`GrayShader`](crate::gpu::GrayShader) and
+    /// [`RgbShader`](crate::gpu::RgbShader) unless changed.
+    pub shaders: ImageShaders,
+    /// Draws the image with `shaders`, and its masks
+    drawing: Drawing,
     /// Whether the current frame holds the image back: set by the pointer
     /// being down on the viewer, or by a tool while it handles its interaction.
     /// Starts every frame as `false`.
     postpone_new_images: bool,
     /// The latest image handed to `set_image`, waiting for the intake.
     pending_image: PendingImageUpdate,
-    /// Draws the masks with the backend chosen in [`State::new`]
-    mask_painter: Box<dyn MaskPainter>,
 }
 
 /// An image waiting to be shown by a [`State`], optionally with a callback.
@@ -103,10 +117,10 @@ pub struct StateConfig {
 }
 
 impl State {
-    /// Create a new State with the given tools, drawing with the renderer
-    /// eframe uses (see [`gpu`](crate::gpu)), e.g.
-    /// `State::new::<imanot::gpu::Glow>(tools)`.
-    pub fn new<B: GpuBackend>(tools: Tools) -> Self {
+    /// Create a new State with the given tools, drawing in `ctx` (that of all
+    /// its frames) with the renderer eframe uses (see [`gpu`](crate::gpu)),
+    /// e.g. `State::new::<imanot::gpu::Glow>(&cc.egui_ctx, tools)`.
+    pub fn new<B: GpuBackend>(ctx: &egui::Context, tools: Tools) -> Self {
         Self {
             image_state: crate::ImageState::NotLoaded,
             viewer: ImageViewer::default(),
@@ -118,11 +132,21 @@ impl State {
                 );
             })),
             config: StateConfig::default(),
+            shaders: ImageShaders::default(),
+            drawing: Drawing::new::<B>(ctx),
             postpone_new_images: false,
             pending_image: PendingImageUpdate::None,
-            mask_painter: Box::new(GpuMasks::<B>::new()),
         }
     }
+
+    /// Reads back the shown image as it is displayed (by its shader with its
+    /// settings, without masks and tools). Tools get it with
+    /// [`Tool::display_changed`](crate::Tool::display_changed).
+    #[must_use]
+    pub fn display_reader(&self) -> &DisplayReader {
+        self.drawing.display_reader()
+    }
+
     /// Shows `image` as soon as neither the pointer nor a tool holds the
     /// current image (see the type docs). The first image, or one replacing an
     /// error, is shown right away. Each call overrides a not yet shown image.
@@ -145,18 +169,24 @@ impl State {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> InnerResponse<Option<ImageViewerInteraction>> {
         let ctx = ui.ctx().clone();
+        self.drawing.take_broken_shaders(&mut self.shaders);
         if let ImageState::Loaded(image) = &mut self.image_state {
             image.masks.handle_events(&ctx);
         }
 
+        let image_size = match &self.image_state {
+            ImageState::Loaded(loaded) => {
+                let (width, height) = loaded.image.original.dimensions();
+                Some(egui::vec2(width.get() as f32, height.get() as f32))
+            }
+            _ => None,
+        };
         let InnerResponse { inner, response } =
-            self.viewer
-                .ui(ui, self.image_state.sources(), Some(Sense::click()));
-        // Right above the image, below whatever the tools draw. Filled once the
-        // tools ran, so the masks show this very frame's hover and edits.
-        let mask_slot = inner
+            self.viewer.ui(ui, image_size, Some(Sense::click()));
+        // Below whatever the tools draw
+        let slots = inner
             .as_ref()
-            .map(|r| r.image_painter.painter().add(egui::Shape::Noop));
+            .map(|r| Slots::reserve(r.image_painter.painter()));
 
         // Reset before the tools are called, so that only the pointer or a tool
         // actively setting it to `true` holds the next image back.
@@ -171,20 +201,31 @@ impl State {
         });
 
         // Before the intake: this frame shows the image the masks belong to
-        if let (Some(slot), Some(r), ImageState::Loaded(image)) =
-            (mask_slot, &inner, &self.image_state)
-        {
-            let painter = &r.image_painter;
-            self.mask_painter
-                .paint(painter.painter(), slot, painter.image_rect(), &image.masks);
-        }
+        let mut display_changed = match (slots, &inner, &self.image_state) {
+            (Some(slots), Some(r), ImageState::Loaded(loaded)) => {
+                self.drawing
+                    .paint(&r.image_painter, slots, loaded, &mut self.shaders)
+            }
+            _ => false,
+        };
 
         // The one place a new image is taken over. Only now is the hold of this
-        // very frame known, and the old textures have been painted already.
+        // very frame known, and the old texture has been painted already.
         if self.take_over_pending_image(&ctx) {
             // Painted by the next frame, which egui only runs on request
             ctx.request_repaint();
         }
+        if !matches!(self.image_state, ImageState::Loaded(_)) {
+            // The GPU doesn't need to hold an image which isn't shown. On top
+            // of what this frame painted, the old image possibly.
+            let painter = inner
+                .as_ref()
+                .map_or_else(|| ui.painter(), |r| r.image_painter.painter());
+            display_changed |= self.drawing.release(painter);
+        }
+        // And tools set since the last frame are told anyway
+        self.tools
+            .display_changed(self.drawing.display_reader(), display_changed);
 
         self.cursor_image
             .apply(inner.as_ref().and_then(|r| r.cursor_image_pos).is_some());
@@ -215,21 +256,28 @@ impl State {
     /// callback unrun.
     fn install(&mut self, pending: PendingImage, ctx: &egui::Context) {
         let PendingImage { data, callback, .. } = pending;
-        let is_new_image = !matches!(&self.image_state, ImageState::Loaded(l) if l.id == data.id);
-        let result = match &mut self.image_state {
-            ImageState::Loaded(existing) => existing.replace(data, ctx),
+        let ImageData {
+            id,
+            image,
+            masks,
+            history_strategy,
+        } = data;
+        let is_new_image = !matches!(&self.image_state, ImageState::Loaded(l) if l.id == id);
+        // Everything that can fail, before the shown image is replaced
+        if let Err(e) = Drawing::check(&image.original, &mut self.shaders, ctx) {
+            self.image_state = ImageState::Error(e.to_string());
+            return;
+        }
+        match &mut self.image_state {
+            ImageState::Loaded(existing) => existing.replace(id, image, masks, history_strategy),
             state => {
-                if data.history_strategy == HistoryStrategy::Keep {
+                if history_strategy == HistoryStrategy::Keep {
                     log::debug!("HistoryStrategy::Keep without a shown image: no history to keep");
                 }
-                ImageStateLoaded::from_image_data(data, ctx).map(|loaded| {
-                    *state = ImageState::Loaded(loaded);
-                })
+                *state = ImageState::Loaded(ImageStateLoaded::new(id, image, masks));
             }
-        };
-        if let Err(e) = result {
-            self.image_state = ImageState::Error(e.to_string());
-        } else if let ImageState::Loaded(loaded) = &mut self.image_state {
+        }
+        if let ImageState::Loaded(loaded) = &mut self.image_state {
             if self.config.reset_viewport_on_image_load && is_new_image {
                 self.viewer.reset();
             }
@@ -275,6 +323,9 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    //! The intake of images by [`State::ui`], and how tools take part in it. The
+    //! helpers are shared with the tests of [`drawing`](super::drawing).
+
     use std::{
         num::NonZeroU32,
         sync::{
@@ -287,8 +338,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        ImageId, ImageLoadOk, MaskDefaultActions, OriginalImage, PanTool, PixelArea,
-        PixelAreaStack, RgbImageInterleaved, Tool, ToolContext,
+        Image, ImageId, ImageLoadOk, MaskDefaultActions, PanTool, PixelArea, PixelAreaStack,
+        RgbImageInterleaved, Tool, ToolContext,
     };
 
     /// Mimics a tool with uncommitted state (like DragTool with a selection).
@@ -310,9 +361,9 @@ mod tests {
     }
 
     /// Runs `State::ui` headless, one frame at a time.
-    struct Harness {
+    pub(super) struct Harness {
         ctx: egui::Context,
-        state: State,
+        pub(super) state: State,
         /// While `true`, the primary tool holds the image
         tool_hold: Arc<AtomicBool>,
         /// How often the primary tool was told about an image, i.e. how often an image was installed
@@ -320,21 +371,22 @@ mod tests {
     }
 
     impl Harness {
-        const CENTER: egui::Pos2 = egui::pos2(400.0, 300.0);
+        pub(super) const CENTER: egui::Pos2 = egui::pos2(400.0, 300.0);
 
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let tool_hold = Arc::new(AtomicBool::new(false));
             let tool_loads = Arc::new(AtomicUsize::new(0));
             let primary = HoldTool {
                 hold: tool_hold.clone(),
                 updates: tool_loads.clone(),
             };
+            let ctx = egui::Context::default();
             Self {
-                ctx: egui::Context::default(),
-                state: State::new::<crate::gpu::Headless>(Tools::new(
-                    Box::new(primary),
-                    Box::new(PanTool::default()),
-                )),
+                state: State::new::<crate::gpu::Headless>(
+                    &ctx,
+                    Tools::new(Box::new(primary), Box::new(PanTool::default())),
+                ),
+                ctx,
                 tool_hold,
                 tool_loads,
             }
@@ -361,7 +413,7 @@ mod tests {
             repaint
         }
 
-        fn frame(&mut self) -> bool {
+        pub(super) fn frame(&mut self) -> bool {
             self.frame_with(Vec::new())
         }
 
@@ -375,21 +427,21 @@ mod tests {
         }
 
         /// Shows `id` and makes sure the viewer has a widget the pointer can interact with
-        fn show(&mut self, id: &str) {
+        pub(super) fn show(&mut self, id: &str) {
             self.state.set_image(image(id, 10, HistoryStrategy::Reset));
             self.frame();
             self.frame_with(vec![egui::Event::PointerMoved(Self::CENTER)]);
             assert_eq!(self.shown_id().as_deref(), Some(id));
         }
 
-        fn shown_id(&self) -> Option<String> {
+        pub(super) fn shown_id(&self) -> Option<String> {
             match &self.state.image_state {
                 ImageState::Loaded(loaded) => Some(loaded.id.to_string()),
                 _ => None,
             }
         }
 
-        fn installs(&self) -> usize {
+        pub(super) fn installs(&self) -> usize {
             self.tool_loads.load(Ordering::Relaxed)
         }
 
@@ -398,7 +450,7 @@ mod tests {
         }
     }
 
-    fn image(id: &str, side: u32, history_strategy: HistoryStrategy) -> ImageData {
+    pub(super) fn image(id: &str, side: u32, history_strategy: HistoryStrategy) -> ImageData {
         let width = NonZeroU32::new(side).expect("Side is not zero");
         // A single row is enough, the tests only care about the dimensions
         let buffer = RgbImageInterleaved::new_arc(
@@ -409,13 +461,62 @@ mod tests {
         .expect("Buffer matches dimensions");
         ImageData::new(
             ImageId::from(id),
-            ImageLoadOk {
-                original: OriginalImage::Rgb8(buffer.clone()),
-                adjust: buffer,
-            },
+            ImageLoadOk::new(buffer),
             PixelAreaStack::default(),
             history_strategy,
         )
+    }
+
+    /// RGBA8 with more pixels than a texture of egui's default limit (2048
+    /// texels per side) holds
+    pub(super) fn too_large(id: &str) -> ImageData {
+        let [width, height] = [2049, 2048].map(|side| NonZeroU32::new(side).expect("Not zero"));
+        let pixels = vec![[0u8; 4]; 2049 * 2048];
+        let buffer =
+            Image::<[u8; 4], 1>::new_vec(pixels, width, height).expect("Buffer matches dimensions");
+        ImageData::new(
+            ImageId::from(id),
+            ImageLoadOk::new(buffer),
+            PixelAreaStack::default(),
+            HistoryStrategy::Reset,
+        )
+    }
+
+    /// A gray image, `values` in a single row
+    pub(super) fn gray(id: &str, values: Vec<u16>) -> ImageData {
+        let width = NonZeroU32::new(values.len() as u32).expect("Not empty");
+        let buffer = Image::<u16, 1>::new_vec(values, width, NonZeroU32::MIN)
+            .expect("Buffer matches dimensions");
+        ImageData::new(
+            ImageId::from(id),
+            ImageLoadOk::new(buffer),
+            PixelAreaStack::default(),
+            HistoryStrategy::Reset,
+        )
+    }
+
+    /// What the frame drew: `"image:<shader>"`, `"masks"` or `"tool"` (circles)
+    pub(super) fn drawn(ctx: &egui::Context, state: &mut State) -> Vec<String> {
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            state.ui(ui);
+        });
+        let drawn = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Callback(callback) => {
+                    let callback = &callback.callback;
+                    callback
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| callback.downcast_ref::<&str>().map(|s| s.to_string()))
+                }
+                egui::Shape::Circle(_) => Some("tool".to_owned()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        drawn
     }
 
     #[test]
@@ -537,19 +638,6 @@ mod tests {
         assert_eq!(h.installs(), 2);
     }
 
-    #[test]
-    fn an_image_exceeding_the_texture_limit_errors_without_touching_the_tools() {
-        let mut h = Harness::new();
-        h.show("a");
-
-        h.state
-            .set_image(image("wide", 1 << 20, HistoryStrategy::Reset));
-        h.frame();
-
-        assert!(matches!(h.state.image_state, ImageState::Error(_)));
-        assert_eq!(h.installs(), 1);
-    }
-
     struct CountTool(Arc<AtomicUsize>);
 
     impl Tool for CountTool {
@@ -602,59 +690,6 @@ mod tests {
         h.state.set_image(image("b", 10, HistoryStrategy::Reset));
         h.frame();
         assert_eq!(late.load(Ordering::Relaxed), 1);
-    }
-
-    /// Adds a mask layer in the first frame it runs and always draws an overlay
-    struct EditTool {
-        edited: bool,
-    }
-
-    impl Tool for EditTool {
-        fn handle_interaction(&mut self, ctx: ToolContext) {
-            if !self.edited {
-                self.edited = true;
-                ctx.image
-                    .masks
-                    .add(SortedRanges::from(imask::Span::new(0..5, 0)));
-            }
-            ctx.painter
-                .painter()
-                .circle_filled(Harness::CENTER, 3.0, egui::Color32::RED);
-        }
-    }
-
-    #[test]
-    fn masks_are_drawn_between_image_and_tools_including_the_frames_edits() {
-        let ctx = egui::Context::default();
-        let tool = EditTool { edited: false };
-        let mut state = State::new::<crate::gpu::Headless>(Tools::new(
-            Box::new(tool),
-            Box::new(PanTool::default()),
-        ));
-        state.set_image(image("a", 10, HistoryStrategy::Reset));
-        let mut drawn = || {
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                state.ui(ui);
-            });
-            let drawn = output
-                .shapes
-                .iter()
-                .filter_map(|clipped| match &clipped.shape {
-                    egui::Shape::Mesh(_) => Some("image"),
-                    egui::Shape::Callback(_) => Some("masks"),
-                    egui::Shape::Circle(_) => Some("tool"),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            output.drop_without_applying_deltas();
-            drawn
-        };
-        assert_eq!(
-            drawn(),
-            [] as [&str; 0],
-            "Image is installed after the frame"
-        );
-        assert_eq!(drawn(), ["image", "masks", "tool"]);
     }
 
     #[test]
@@ -762,7 +797,7 @@ mod tests {
 
         let log2 = log.clone();
         h.state.set_image(
-            PendingImage::new(image("wide", 1 << 20, HistoryStrategy::Reset))
+            PendingImage::new(too_large("large"))
                 .with_callback(move |_| log2.borrow_mut().push("ran".into())),
         );
         h.frame();

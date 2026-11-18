@@ -1,11 +1,11 @@
-use std::{future::Future, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use imask::NonZeroRange;
 use log::debug;
 use ndarray::Array;
 use ort::{Error as OrtError, session::Session, value::Value};
 
-use super::{InferenceError, RgbImageInterleaved, SamEmbeddings, inference::extract_pixel_ranges};
+use super::{InferenceError, SamEmbeddings, inference::extract_pixel_ranges};
 
 #[derive(Clone)]
 pub struct SamSession {
@@ -17,7 +17,7 @@ impl SamSession {
     pub fn new(path: &Path) -> Result<Self, InferenceError> {
         eprintln!("[DEBUG] SamSession::new called with path: {:?}", path);
         eprintln!("[DEBUG] About to create Session::builder()...");
-        let mut builder = Session::builder()?;
+        let mut builder = encoder_builder()?;
         eprintln!("[DEBUG] Session::builder() succeeded");
         let encoder = builder.commit_from_file(path.join("vit_t_encoder.onnx"))?;
         eprintln!("[DEBUG] encoder loaded");
@@ -30,35 +30,11 @@ impl SamSession {
         })
     }
 
-    pub fn get_image_embeddings(
-        &self,
-        img: RgbImageInterleaved<u8>,
-    ) -> impl Future<Output = Result<SamEmbeddings, InferenceError>> + Send + 'static {
-        let (tx, rx) = futures::channel::oneshot::channel();
-
-        let session = self.encoder.clone();
-        let handle = std::thread::spawn(move || {
-            let mut session = session.lock().expect("Mutex is not poisoned");
-            let r = Self::get_image_embeddings_blocking(&mut session, img);
-            tx.send(r)
-        });
-        async move {
-            let r = rx
-                .await
-                .map_err(|e| InferenceError::Other(Arc::new(e)))
-                .and_then(|a| a);
-            handle
-                .join()
-                .expect("SAM thread does not panic")
-                .expect("Channel cant be gone");
-            r
-        }
-    }
-    pub fn get_image_embeddings_blocking(
-        encoder: &mut Session,
-        img: RgbImageInterleaved<u8>,
-    ) -> Result<SamEmbeddings, InferenceError> {
-        let image_input = super::inference::prepare_image_input(&img)?;
+    /// The embeddings of `image` (RGB8, as displayed): runs the encoder,
+    /// which takes a while
+    pub fn encode(&self, image: image::RgbImage) -> Result<SamEmbeddings, InferenceError> {
+        let mut encoder = self.encoder.lock().expect("Mutex is not poisoned");
+        let image_input = super::inference::prepare_image_input(image)?;
         // Prepare tensor for the SAM encoder model
         let input_as_values = image_input.image_data.to_owned();
         let encoder_inputs = ort::inputs![Value::from_array(input_as_values)?];
@@ -153,6 +129,17 @@ impl SamSession {
             embeddings.original_width,
         ))
     }
+}
+
+/// For the encoder, which runs whenever the display changes: it leaves a
+/// core to the UI and doesn't spin while waiting, not to make the UI lag
+fn encoder_builder() -> Result<ort::session::builder::SessionBuilder, OrtError> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get().saturating_sub(1).max(1));
+    Ok(Session::builder()?
+        .with_intra_threads(threads)?
+        .with_intra_op_spinning(false)?
+        .with_inter_op_spinning(false)?)
 }
 
 impl From<OrtError> for InferenceError {

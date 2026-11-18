@@ -9,12 +9,39 @@ use std::{
 
 use bytemuck::{AnyBitPattern, NoUninit};
 use futures::{FutureExt, future::BoxFuture};
-use imanot::{ImageData, ImageId, PixelArea, PixelAreaStack, load_image};
-use imask::{ImageDimension, ImaskSet, Roi, SignedNonZeroable, Span};
-use itertools::Itertools;
-use log::info;
+use imanot::{ImageData, ImageId, ImageLoadOk, PixelArea, PixelAreaStack};
+use imask::{ImageDimension, ImaskSet, PipelineResult, Roi, SortedRanges};
 
-use super::{ImageListTaskItem, Kind, MaybeOneOrMany, PREAMBLE, Storage, VERSION};
+use itertools::{Either, Itertools};
+use log::{info, warn};
+
+use super::{ImageListTaskItem, Storage};
+use decode::{EXTENSIONS, decode};
+
+mod decode;
+
+/// Start of the mask files
+const PREAMBLE: [u8; 5] = *b"annot";
+/// Of the mask files written
+const VERSION: u16 = 2;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Kind {
+    Mask,
+    Image,
+}
+
+impl FromStr for Kind {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "masks" => Ok(Self::Mask),
+            image if EXTENSIONS.contains(&image) => Ok(Self::Image),
+            _ => Err(()),
+        }
+    }
+}
 
 pub struct FileStorage {
     base: String,
@@ -110,9 +137,7 @@ impl Storage for FileStorage {
     }
 
     fn load_image(&self, id: &ImageId) -> BoxFuture<'static, std::io::Result<ImageData>> {
-        fn load_internal<
-            TLen: SignedNonZeroable + Copy + NoUninit + AnyBitPattern + Default + std::fmt::Debug,
-        >(
+        fn load_internal<TLen: Copy + NoUninit + AnyBitPattern + Default>(
             f: std::fs::File,
             image_width: NonZeroU32,
             image_height: NonZeroU32,
@@ -126,6 +151,9 @@ impl Storage for FileStorage {
             let mut all = Vec::new();
             let mut starts = Vec::<u32>::new();
             let mut lens = Vec::<TLen>::new();
+            let image = Roi::from_dimensions(image_width, image_height);
+            // Of the file, also the ones without pixels within the image
+            let mut layer = 0usize;
 
             fn read_u32<T: Read>(mut r: T) -> io::Result<u32> {
                 let mut buf = [0; 4];
@@ -142,12 +170,8 @@ impl Storage for FileStorage {
                 if pixel_range_len == 0 {
                     continue;
                 }
-                let (bounds, color) = if file_version == 1 {
-                    let color = imanot::random_color_from_seed(all.len() as u16);
-                    (
-                        Roi::new_unchecked(0..image_width.get(), 0..image_height.get()),
-                        color,
-                    )
+                let bounds = if file_version == 1 {
+                    image
                 } else {
                     let offset_x = read_u32(&mut f)?;
                     let offset_y = read_u32(&mut f)?;
@@ -162,38 +186,67 @@ impl Storage for FileStorage {
                         io::ErrorKind::InvalidData,
                         "y + height overflows",
                     ))?;
-
-                    let color = imanot::random_color_from_seed(all.len() as u16);
-                    (Roi::new(offset_x..x_end, offset_y..y_end), color)
+                    Roi::new(offset_x..x_end, offset_y..y_end)
                 };
 
                 starts.resize(pixel_range_len, 0);
                 lens.resize(pixel_range_len, Default::default());
                 f.read_exact(bytemuck::cast_slice_mut(&mut starts))?;
                 f.read_exact(bytemuck::cast_slice_mut(&mut lens))?;
-                // Generate color based on current position (simulating the seed)
-                let pixels = starts
-                    .iter()
-                    .zip(lens.iter())
-                    .map(|(start, len)| match TLen::create_non_zero(*len) {
-                        Some(l) => {
-                            let x = *start % bounds.width().get() + bounds.x.start;
-                            let y = *start / bounds.width().get() + bounds.y.start;
-                            Ok(Span::new(x..x + u32::from(l.into()), y))
-                        }
-                        None => Err(std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            format!("position {start},{len:?}: Found ZeroValue"),
-                        )),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .with_roi(bounds);
-                let area =
-                    PixelArea::new(pixels, color).expect("Group cannot be empty, checked in loop");
-                all.push(area);
+                let pixels = layer_pixels(&starts, &lens, bounds, image).map_err(|e| {
+                    io::Error::new(ErrorKind::InvalidData, format!("Layer {layer}: {e}"))
+                })?;
+                match pixels {
+                    Some(pixels) => {
+                        let color = imanot::random_color_from_seed(all.len() as u16);
+                        all.push(PixelArea::from_ranges(pixels, color));
+                    }
+                    None => warn!("Layer {layer}: No pixels within the image, dropped"),
+                }
+                layer += 1;
             }
 
             Ok(all)
+        }
+
+        /// The pixels of a layer within the `image`, `None` if there are none.
+        ///
+        /// The ranges `start..start + len` are positions within `bounds`
+        /// (`y * width + x`) as `SortedRanges::iter_roi` writes them: ordered
+        /// and a range may continue in the next row. Pixels beyond the bounds
+        /// or the image, e.g. of an image replaced by a smaller one, are
+        /// clipped.
+        fn layer_pixels<TLen: Copy>(
+            starts: &[u32],
+            lens: &[TLen],
+            bounds: Roi<u32>,
+            image: Roi<u32>,
+        ) -> Result<Option<SortedRanges<u32>>, String>
+        where
+            u32: From<TLen>,
+        {
+            let ranges = starts.iter().zip(lens).map(|(&start, &len)| {
+                let start = u64::from(start);
+                start..start + u64::from(u32::from(len))
+            });
+            // Positions beyond the bounds continue in the rows below
+            let end = ranges.clone().next_back().map_or(0, |last| last.end);
+            let rows = end.div_ceil(u64::from(bounds.width().get()));
+            let y_end = u32::try_from(u64::from(bounds.y.start) + rows)
+                .map_err(|_| format!("Pixels up to {end} beyond the rows of 32 bits"))?
+                .max(bounds.y.end);
+            let covering = Roi::new(bounds.x.start..bounds.x.end, bounds.y.start..y_end);
+            // Fails for empty, unordered or overlapping ranges
+            let pixels = SortedRanges::try_from_ordered_iter(ranges.with_roi(covering))
+                .map_err(|e| e.to_string())?;
+            let Some(visible) = bounds.intersection(&image) else {
+                return Ok(None);
+            };
+            // Usually the ranges lie within, they are returned as is then
+            pixels
+                .clip_inplace(visible)
+                .allow_empty()
+                .map_err(|e| e.to_string())
         }
 
         let id = id.clone();
@@ -201,10 +254,9 @@ impl Storage for FileStorage {
             let image_bytes = std::fs::read(&*id)?;
             let mask_path = Self::get_mask_path(&id)?;
 
-            let image_load_ok = load_image(&image_bytes)?;
-            let image_width = image_load_ok.original.width();
-            let image_height = image_load_ok.original.height();
-            let masks = match std::fs::File::open(mask_path) {
+            let image = ImageLoadOk::new(decode(&image_bytes)?);
+            let (image_width, image_height) = image.original.dimensions();
+            let masks = match std::fs::File::open(&mask_path) {
                 Ok(mut f) => {
                     let mut preamble = [0; PREAMBLE.len()];
                     f.read_exact(&mut preamble)?;
@@ -218,22 +270,24 @@ impl Storage for FileStorage {
                     f.read_exact(&mut version_bytes)?;
                     let file_version = u16::from_le_bytes(version_bytes);
                     match file_version {
-                        1 => load_internal::<u16>(f, image_width, image_height, file_version)?,
-                        2 => load_internal::<u32>(f, image_width, image_height, file_version)?,
-                        x => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::Unsupported,
-                                format!("Unsupported version {x}"),
-                            ));
-                        }
+                        1 => load_internal::<u16>(f, image_width, image_height, file_version),
+                        2 => load_internal::<u32>(f, image_width, image_height, file_version),
+                        x => Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("Unsupported version {x}"),
+                        )),
                     }
+                    // Tells which file it is, e.g. to move it away
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("{}: {e}", mask_path.display()))
+                    })?
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
                 Err(e) => return Err(e),
             };
             Ok(ImageData::new(
                 id,
-                image_load_ok,
+                image,
                 PixelAreaStack::from(masks),
                 imanot::HistoryStrategy::Reset,
             ))
@@ -301,23 +355,18 @@ impl Storage for FileStorage {
 pub fn visit_directory_files(
     path: impl Into<PathBuf>,
 ) -> impl Iterator<Item = std::io::Result<DirEntry>> {
-    fn one_level(path: PathBuf) -> MaybeOneOrMany<std::io::Result<DirEntry>> {
-        match std::fs::read_dir(path) {
-            Ok(readdir) => MaybeOneOrMany::Many(Box::new(readdir.flat_map(|entry| match entry {
-                Ok(entry) => match entry.file_type() {
-                    Ok(filetype) => {
-                        if filetype.is_dir() {
-                            one_level(entry.path())
-                        } else {
-                            MaybeOneOrMany::MaybeOne(Some(Ok(entry)))
-                        }
-                    }
-                    Err(e) => MaybeOneOrMany::MaybeOne(Some(Err(e))),
-                },
-                Err(e) => MaybeOneOrMany::MaybeOne(Some(Err(e))),
-            }))),
-            Err(e) => MaybeOneOrMany::MaybeOne(Some(Err(e))),
-        }
+    type Entries = Box<dyn Iterator<Item = std::io::Result<DirEntry>>>;
+    fn one_level(path: PathBuf) -> Either<std::iter::Once<std::io::Result<DirEntry>>, Entries> {
+        let entries = match std::fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(e) => return Either::Left(std::iter::once(Err(e))),
+        };
+        Either::Right(Box::new(entries.flat_map(|entry| {
+            match entry.and_then(|entry| Ok((entry.file_type()?.is_dir(), entry))) {
+                Ok((true, dir)) => one_level(dir.path()),
+                file => Either::Left(std::iter::once(file.map(|(_, entry)| entry))),
+            }
+        })))
     }
     one_level(path.into())
 }
@@ -325,6 +374,150 @@ pub fn visit_directory_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An image of 10x6 pixels in a new directory, the masks are next to it
+    struct Annotated {
+        _dir: tempfile::TempDir,
+        id: ImageId,
+        storage: FileStorage,
+    }
+
+    impl Annotated {
+        fn new() -> io::Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let image_path = dir.path().join("image.png");
+            image::GrayImage::new(10, 6)
+                .save(&image_path)
+                .map_err(io::Error::other)?;
+            Ok(Self {
+                id: ImageId::from(image_path.to_str().expect("UTF-8")),
+                storage: FileStorage::new(dir.path().to_str().expect("UTF-8")),
+                _dir: dir,
+            })
+        }
+
+        /// A mask file of `version` with `layers` written as is
+        fn write_masks(&self, version: u16, layers: &[u8]) -> io::Result<()> {
+            let mut file = std::fs::File::create(FileStorage::get_mask_path(&self.id)?)?;
+            file.write_all(&PREAMBLE)?;
+            file.write_all(&version.to_le_bytes())?;
+            let mut file = brotli::CompressorWriter::new(file, 4096, 11, 22);
+            file.write_all(layers)?;
+            file.flush()
+        }
+
+        fn load(&self) -> io::Result<Vec<SortedRanges<u32>>> {
+            let loaded = futures::executor::block_on(self.storage.load_image(&self.id))?;
+            Ok(loaded
+                .masks
+                .iter()
+                .map(|(_, area)| area.pixels.clone())
+                .collect())
+        }
+    }
+
+    /// Stores `masks` for an image of 10x6 pixels and loads them again
+    fn round_trip(masks: Vec<SortedRanges<u32>>) -> io::Result<Vec<SortedRanges<u32>>> {
+        let annotated = Annotated::new()?;
+        let stack = PixelAreaStack::from(
+            masks
+                .into_iter()
+                .map(|pixels| PixelArea::from_ranges(pixels, [255, 0, 0, 255]))
+                .collect::<Vec<_>>(),
+        );
+        futures::executor::block_on(annotated.storage.store_masks(&annotated.id, &stack))?;
+        annotated.load()
+    }
+
+    /// A layer of version 1: positions in the image, lengths of 16 bits
+    fn layer_v1(ranges: &[(u32, u16)]) -> Vec<u8> {
+        let mut bytes = (ranges.len() as u16).to_le_bytes().to_vec();
+        bytes.extend(ranges.iter().flat_map(|(start, _)| start.to_le_bytes()));
+        bytes.extend(ranges.iter().flat_map(|(_, len)| len.to_le_bytes()));
+        bytes
+    }
+
+    /// A layer of version 2: the bounds `[x, y, width, height]`, positions
+    /// within them, lengths of 32 bits
+    fn layer_v2(bounds: [u32; 4], ranges: &[(u32, u32)]) -> Vec<u8> {
+        let mut bytes = (ranges.len() as u16).to_le_bytes().to_vec();
+        bytes.extend(bounds.iter().flat_map(|value| value.to_le_bytes()));
+        bytes.extend(ranges.iter().flat_map(|(start, _)| start.to_le_bytes()));
+        bytes.extend(ranges.iter().flat_map(|(_, len)| len.to_le_bytes()));
+        bytes
+    }
+
+    /// The ranges are written ordered, other ones are invalid
+    #[test]
+    fn invalid_ranges_are_an_error_naming_the_file() -> io::Result<()> {
+        let annotated = Annotated::new()?;
+        for (ranges, reason) in [
+            (&[(20, 3), (2, 4)][..], "Unordered"),
+            (&[(2, 4), (4, 1)][..], "Overlapping"),
+            (&[(3, 0)][..], "Empty"),
+        ] {
+            annotated.write_masks(1, &layer_v1(ranges))?;
+            let error = annotated.load().expect_err(reason);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{reason}");
+            let message = error.to_string();
+            assert!(message.contains("image.masks"), "{reason}: {message}");
+            assert!(message.contains("Layer 0"), "{reason}: {message}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pixels_beyond_the_bounds_of_their_layer_are_clipped() -> io::Result<()> {
+        let annotated = Annotated::new()?;
+        // Pixels 3..8 within bounds of 2x2 pixels, the rows 2 and 3 are beyond
+        annotated.write_masks(2, &layer_v2([0, 0, 2, 2], &[(3, 5)]))?;
+        let expected = SortedRanges::try_from_ordered_iter(
+            std::iter::once(3u32..4).with_roi(Roi::new(0u32..2, 0..2)),
+        )?;
+        assert_eq!(annotated.load()?, [expected]);
+        Ok(())
+    }
+
+    /// E.g. the masks of an image which was replaced by a smaller one
+    #[test]
+    fn masks_beyond_the_image_are_clipped() -> io::Result<()> {
+        let annotated = Annotated::new()?;
+        let layers = [
+            // (9, 0), (9, 1) and (10, 1), one column beyond 10x6
+            layer_v2([9, 0, 2, 2], &[(0, 1), (2, 2)]),
+            // Entirely beyond, dropped
+            layer_v2([10, 0, 2, 2], &[(0, 1)]),
+            // Within the image, as is
+            layer_v2([8, 4, 2, 2], &[(0, 1)]),
+        ];
+        annotated.write_masks(2, &layers.concat())?;
+        let expected = [
+            // (9, 0) and (9, 1) merge to a single range
+            SortedRanges::try_from_ordered_iter(
+                std::iter::once(0u32..2).with_roi(Roi::new(9u32..10, 0..2)),
+            )?,
+            SortedRanges::try_from_ordered_iter(
+                std::iter::once(0u32..1).with_roi(Roi::new(8u32..10, 4..6)),
+            )?,
+        ];
+        assert_eq!(annotated.load()?, expected);
+        Ok(())
+    }
+
+    /// The ranges of a mask are stored within its bounds, where they may
+    /// continue in the next row: a rectangle is a single range
+    #[test]
+    fn masks_with_ranges_over_several_rows_survive_a_round_trip() -> io::Result<()> {
+        let rect: SortedRanges<u32> = Roi::new(2u16..5, 1..4).into();
+        // 2..4 is the right pixel of the bounds in row 0 and the left in row 1
+        let wrapping = SortedRanges::try_from_ordered_iter(
+            [0u32..1, 2..4, 5..6].with_roi(Roi::new(4u32..7, 2..4)),
+        )?;
+        assert_eq!(rect.len(), 1, "One range over all rows");
+        let masks = vec![rect, wrapping];
+        assert_eq!(round_trip(masks.clone())?, masks);
+        Ok(())
+    }
 
     #[test]
     fn same_names_in_different_directories_are_listed_separately() {

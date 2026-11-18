@@ -12,12 +12,12 @@ name = "annotation-tool-app"
 path = "src/main.rs"
 
 [dependencies]
-bytemuck = "1"
+bytemuck = { version = "1", features = ["derive"] }
 brotli = "9"
 eframe = { workspace = true, features = [
     "default_fonts",
 ] }
-imanot = { path = "../imanot", features = ["image-0_25"] }
+imanot = { path = "../imanot" }
 egui = { workspace = true, features = ["default_fonts"] }
 emath = { workspace = true, features = ["serde"] }
 env_logger = { version = "0.11", default-features = false, features = [
@@ -25,11 +25,6 @@ env_logger = { version = "0.11", default-features = false, features = [
     "humantime",
 ] }
 futures = "0.3"
-image = { version = "0.25", default-features = false, features = [
-    "png",
-    "jpeg",
-    "tiff",
-] }
 imask.workspace = true
 imbuf.workspace = true
 itertools.workspace = true
@@ -40,9 +35,28 @@ rolling-stats = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# Streams exported images into PNG, see `app/export.rs`
+png = "0.18"
+
+# Native only: decoding image files (see `storage/decode.rs`), which the web
+# app has none of, and resizing them for SAM
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+image = { workspace = true, features = [
+    "png",
+    "jpeg",
+    "tiff",
+] }
+imbuf-image.workspace = true
+imbuf-tiff.workspace = true
+# Asks where exported images are saved (see `app/export.rs`), the web app
+# downloads them instead. On Linux by an XDG desktop portal, or by zenity
+# without one (e.g. on WSL).
+rfd = "0.18"
 
 [dev-dependencies]
 tempfile = "3"
+# Writes the TIFFs decoded by the tests, the version `imbuf-tiff` and `image` use
+tiff = "0.11"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
@@ -52,6 +66,12 @@ web-sys = { version = "0.3", features = [
     "Window",
     "Element",
     "HtmlCanvasElement",
+    # Downloading exported images
+    "Blob",
+    "BlobPropertyBag",
+    "HtmlAnchorElement",
+    "HtmlElement",
+    "Url",
 ] }
 js-sys = "0.3"
 console_error_panic_hook = "0.1"
@@ -66,6 +86,9 @@ wgpu = ["eframe/wgpu", "imanot/wgpu"]
 wayland = ["eframe/wayland"]
 x11 = ["eframe/x11"]
 sam = ["ort", "ndarray"]
+
+[lints]
+workspace = true
 
 #[patch.crates-io]
 #egui = { path = "../myegui/crates/egui" }

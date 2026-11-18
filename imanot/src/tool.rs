@@ -16,6 +16,7 @@ use std::num::NonZeroU32;
 use crate::geometry::scalar_from_f32;
 use crate::{
     AffectedLayer, CursorImageSystem, ImageLoadOk, ImageStateLoaded, ImageViewer, ImgPoint, U20F12,
+    gpu::DisplayReader,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,16 @@ pub trait Tool: Any {
     /// brush size) and may keep state. Override this to drop what is only
     /// valid for the previous image. Most tools don't care.
     fn update_image(&mut self, _image: &ImageLoadOk) {}
+
+    /// Called whenever the displayed image changes: another image, shader or
+    /// settings of the shader (e.g. its limits). For the active and the
+    /// inactive tool alike, and when a tool is set while an image is shown.
+    ///
+    /// `display` reads back what the image looks like, without masks, e.g.
+    /// for a model segmenting what the user sees. It may be kept, it reads
+    /// whatever is displayed when [`DisplayReader::read`] is called. Most
+    /// tools don't care.
+    fn display_changed(&mut self, _display: &DisplayReader) {}
 }
 
 #[derive(Default)]
@@ -249,7 +260,7 @@ impl<'a> ToolContext<'a> {
     /// not over the widget (see [`ToolContext::cursor_image_posf`]) or beside
     /// the image (see [`ImagePainter::try_pixel_at`]).
     pub fn try_pixel_at(&self) -> Option<(u32, u32)> {
-        let (width, height) = self.image.image.adjust.dimensions();
+        let (width, height) = self.image.image.original.dimensions();
         ImagePainter::try_pixel_at(self.cursor_image_posf()?, width, height)
     }
 }

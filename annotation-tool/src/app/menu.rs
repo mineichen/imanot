@@ -85,6 +85,10 @@ impl crate::app::ImageViewerApp {
                 }
             }
 
+            if matches!(self.state.image_state, ImageState::Loaded(_)) {
+                self.exporter.ui(ui, &self.state);
+            }
+
             match &mut self.state.image_state {
                 ImageState::Loaded(ImageStateLoaded { image, .. }) => {
                     super::tools::ui(ui, image, &mut self.tool_registry, &mut self.state.tools);
