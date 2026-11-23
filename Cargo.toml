@@ -27,10 +27,10 @@ serde = { version = "1" }
 # [patch."https://github.com/mineichen/imask.git"]
 # imask = { path = "../imask" }
 
-[patch.crates-io]
-imbuf = { path = "../imbuf/imbuf" }
-imbuf-image = { path = "../imbuf/imbuf-image" }
-imbuf-tiff = { path = "../imbuf/imbuf-tiff" }
+# [patch.crates-io]
+# imbuf = { path = "../imbuf/imbuf" }
+# imbuf-image = { path = "../imbuf/imbuf-image" }
+# imbuf-tiff = { path = "../imbuf/imbuf-tiff" }
 
 
 [workspace.lints.clippy]
