@@ -7,11 +7,11 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-eframe = { version = "0.36", default-features = false }
-egui = { version = "0.36", default-features = false }
-egui_glow = { version = "0.36", default-features = false }
-egui-wgpu = { version = "0.36", default-features = false }
-emath = "0.36"
+eframe = { version = "0.38", default-features = false }
+egui = { version = "0.38", default-features = false }
+egui_glow = { version = "0.38", default-features = false }
+egui-wgpu = { version = "0.38", default-features = false }
+emath = "0.38"
 euclid = "0.22"
 fixed = "1"
 image = { version = "0.25", default-features = false }

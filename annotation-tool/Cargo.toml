@@ -16,6 +16,8 @@ bytemuck = { version = "1", features = ["derive"] }
 brotli = "9"
 eframe = { workspace = true, features = [
     "default_fonts",
+    "clipboard",
+    "system_fonts",
 ] }
 imanot = { path = "../imanot" }
 egui = { workspace = true, features = ["default_fonts"] }

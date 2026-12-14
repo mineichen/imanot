@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use egui::{Color32, ColorImage, Pos2, Rect as EguiRect, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, ColorImage, Pos2, Rect as EguiRect, TextureHandle, TextureOptions};
 use imask::{ImageDimension, Roi, Span};
 
 use crate::{ImagePainter, top_left_of_pixel};
@@ -18,15 +18,16 @@ const PREVIEW_COLOR: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 128);
 /// `try_reposition`). Anything that changes the pixels (resize, rotate, added
 /// layers, …) goes through `show`, which re-rasterizes into the reusable
 /// staging `buffer` and re-uploads the whole (small) texture at once.
-/// `hide` drops the handle but keeps the buffer capacity; the next `show`
-/// recreates the handle.
+/// `hide` drops the handle but keeps the buffer; the next `show` recreates
+/// the handle.
 ///
 /// `buffer` is shared with egui as an `Arc`: `set` takes
 /// `impl Into<ImageData>` and `ImageData::Color` holds an `Arc<ColorImage>`,
 /// so each upload clones the `Arc` (cheap refcount bump) while we keep ours.
 /// As long as egui dropped its clone after the previous frame (the common
-/// case — at most one upload per frame), the next staging reuses the same
-/// allocation via `Arc::get_mut` instead of allocating a fresh vector.
+/// case — at most one upload per frame) and the size didn't change, the next
+/// staging reuses the same allocation via `Arc::get_mut` instead of
+/// allocating a fresh vector.
 pub(crate) struct PreviewState {
     texture: Option<TextureHandle>,
     origin: [u32; 2],
@@ -67,7 +68,7 @@ impl PreviewState {
         let w = bounds.width().get() as usize;
         let h = bounds.height().get() as usize;
         let img = self.stage(w, h);
-        fill_spans(&mut img.pixels, spans, bounds);
+        fill_spans(img.pixels_mut(), spans, bounds);
         match self.texture.as_mut() {
             Some(handle) => handle.set(self.buffer.clone(), TextureOptions::NEAREST),
             None => {
@@ -134,34 +135,25 @@ impl PreviewState {
         );
     }
     /// Stage a `w × h` image for the next upload, reusing the previous
-    /// allocation whenever we are its sole owner. Returns it for span-filling
-    /// via `fill_spans` (which clears every cell the spans don't cover) —
-    /// callers upload via `self.buffer.clone()`. The staged pixels are stale
+    /// allocation whenever we are its sole owner and it has the same size.
+    /// Returns it for span-filling via `fill_spans` (which clears every cell
+    /// the spans don't cover) — callers upload via `self.buffer.clone()`.
+    /// The staged pixels are stale
     /// until filled; fill-before-clone ordering is load-bearing: cloning
     /// first would mutate the image egui may not have consumed yet.
     fn stage(&mut self, w: usize, h: usize) -> &mut ColorImage {
-        let n = w * h;
-        // Count first so no borrow is held across the realloc branch below.
-        if Arc::strong_count(&self.buffer) == 1 {
-            let img = Arc::get_mut(&mut self.buffer).expect("counted a single owner");
-            img.size = [w, h];
-            img.source_size = Vec2::new(w as f32, h as f32);
-            // No clearing: `fill_spans` owns the full content and clears
-            // every uncovered cell, so only growth needs fresh elements.
-            if img.pixels.len() != n {
-                img.pixels.resize(n, Color32::TRANSPARENT);
-            }
-            log::debug!(
-                "drag preview: reuse buffer (capacity {}, need {n}px)",
-                img.pixels.capacity()
-            );
-            img
+        let shared = Arc::strong_count(&self.buffer);
+        // `ColorImage` can't be resized in place, so only an image of the
+        // same resolution is reused. No clearing: `fill_spans` owns the full
+        // content and clears every uncovered cell.
+        if shared == 1 && self.buffer.resolution() == [w, h] {
+            log::debug!("drag preview: reuse buffer ({w}×{h})");
         } else {
-            let shared = Arc::strong_count(&self.buffer);
-            log::debug!("drag preview: realloc ({n}px, still shared by {shared})");
+            let old = self.buffer.resolution();
+            log::debug!("drag preview: realloc ({w}×{h}, was {old:?}, shared by {shared})");
             self.buffer = Arc::new(ColorImage::filled([w, h], Color32::TRANSPARENT));
-            Arc::get_mut(&mut self.buffer).expect("fresh Arc is solely owned")
         }
+        Arc::get_mut(&mut self.buffer).expect("counted a single owner or just allocated")
     }
 }
 
@@ -235,15 +227,23 @@ mod tests {
         let mut preview = PreviewState::new();
         preview.stage(10, 5);
         let ptr_before = Arc::as_ptr(&preview.buffer);
-        let cap_before = preview.buffer.pixels.capacity();
-        assert!(cap_before >= 50);
-        // Smaller restage while solely owned: same Arc, same capacity.
+        let pixels_before = preview.buffer.pixels().as_ptr();
+        // Same-size restage while solely owned: same Arc, same pixels.
         // Content is stale until `fill_spans` runs — only the allocation
         // matters here.
-        preview.stage(8, 4);
+        preview.stage(10, 5);
         assert_eq!(ptr_before, Arc::as_ptr(&preview.buffer));
-        assert_eq!(cap_before, preview.buffer.pixels.capacity());
-        assert_eq!(preview.buffer.size, [8, 4]);
+        assert_eq!(pixels_before, preview.buffer.pixels().as_ptr());
+        assert_eq!(preview.buffer.resolution(), [10, 5]);
+    }
+
+    #[test]
+    fn staging_buffer_reallocs_when_resized() {
+        let mut preview = PreviewState::new();
+        preview.stage(10, 5);
+        preview.stage(8, 4);
+        assert_eq!(preview.buffer.resolution(), [8, 4]);
+        assert_eq!(preview.buffer.pixels().len(), 8 * 4);
     }
 
     #[test]
@@ -254,7 +254,7 @@ mod tests {
         let held = preview.buffer.clone();
         preview.stage(10, 5);
         assert!(!Arc::ptr_eq(&held, &preview.buffer));
-        assert_eq!(preview.buffer.size, [10, 5]);
+        assert_eq!(preview.buffer.resolution(), [10, 5]);
     }
 
     #[test]
