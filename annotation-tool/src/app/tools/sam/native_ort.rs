@@ -1,27 +1,32 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use imask::NonZeroRange;
 use log::debug;
 use ndarray::Array;
-use ort::{Error as OrtError, session::Session, value::Value};
+use ort::{Error as OrtError, environment::Environment, session::Session, value::Value};
 
 use super::{InferenceError, SamEmbeddings, inference::extract_pixel_ranges};
 
 #[derive(Clone)]
 pub struct SamSession {
-    encoder: Arc<std::sync::Mutex<Session>>,
-    decoder: Arc<std::sync::Mutex<Session>>,
+    encoder: Arc<Mutex<Session>>,
+    decoder: Arc<Mutex<Session>>,
 }
 
 impl SamSession {
     pub fn new(path: &Path) -> Result<Self, InferenceError> {
         eprintln!("[DEBUG] SamSession::new called with path: {:?}", path);
         eprintln!("[DEBUG] About to create Session::builder()...");
-        let mut builder = encoder_builder()?;
+        let environment = environment()?;
+        let mut builder = encoder_builder(&environment)?;
         eprintln!("[DEBUG] Session::builder() succeeded");
         let encoder = builder.commit_from_file(path.join("vit_t_encoder.onnx"))?;
         eprintln!("[DEBUG] encoder loaded");
-        let decoder = Session::builder()?.commit_from_file(path.join("vit_t_decoder.onnx"))?;
+        let decoder =
+            Session::builder(&environment)?.commit_from_file(path.join("vit_t_decoder.onnx"))?;
         eprintln!("[DEBUG] decoder loaded");
 
         Ok(Self {
@@ -131,12 +136,25 @@ impl SamSession {
     }
 }
 
+/// The environment of all sessions. ONNX Runtime allows only one per process,
+/// building another fails even after the first is dropped.
+fn environment() -> Result<Environment, OrtError> {
+    static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
+    let mut environment = ENVIRONMENT.lock().expect("Mutex is not poisoned");
+    if let Some(environment) = environment.as_ref() {
+        return Ok(environment.clone());
+    }
+    Ok(environment.insert(ort::init().build()?).clone())
+}
+
 /// For the encoder, which runs whenever the display changes: it leaves a
 /// core to the UI and doesn't spin while waiting, not to make the UI lag
-fn encoder_builder() -> Result<ort::session::builder::SessionBuilder, OrtError> {
+fn encoder_builder(
+    environment: &Environment,
+) -> Result<ort::session::builder::SessionBuilder, OrtError> {
     let threads = std::thread::available_parallelism()
         .map_or(1, |cores| cores.get().saturating_sub(1).max(1));
-    Ok(Session::builder()?
+    Ok(Session::builder(environment)?
         .with_intra_threads(threads)?
         .with_intra_op_spinning(false)?
         .with_inter_op_spinning(false)?)
