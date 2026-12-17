@@ -20,7 +20,9 @@ eframe = { workspace = true, features = [
     "system_fonts",
 ] }
 imanot = { path = "../imanot" }
-egui = { workspace = true, features = ["default_fonts"] }
+# `monochrome_emoji_fonts` has the icons of the menu, `default_fonts` no longer
+# contains them since egui 0.38
+egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 emath = { workspace = true, features = ["serde"] }
 env_logger = { version = "0.11", default-features = false, features = [
     "auto-color",

@@ -154,6 +154,9 @@ impl From<LoadedImage> for ImageLoadOk {
 
 /// The values of a pixel, see [`LoadedImage::pixel`]. Displays the elements
 /// of all channels comma separated, e.g. `12, 34, 56` for RGB.
+///
+/// Format options apply to each number, e.g. `{:.2}` rounds floats and keeps
+/// integers as they are.
 #[derive(Clone, Copy)]
 pub struct PixelValues<'a> {
     image: &'a LoadedImage,
@@ -210,14 +213,15 @@ fn pixel_elements(channel: &DynamicImageChannel, index: usize) -> impl Iterator<
     bytes.chunks_exact(size.max(1))
 }
 
-/// `bytes` of one element of `primitive`, as a number if imanot knows it
+/// `bytes` of one element of `primitive`, as a number with the options of `f`
+/// if imanot knows it
 fn write_element(f: &mut Formatter<'_>, primitive: &str, bytes: &[u8]) -> fmt::Result {
     macro_rules! number {
         ($($name:literal => $type:ty),*) => {
             match primitive {
                 $($name => {
                     if let Ok(bytes) = bytes.try_into() {
-                        return write!(f, "{}", <$type>::from_ne_bytes(bytes));
+                        return Display::fmt(&<$type>::from_ne_bytes(bytes), f);
                     }
                 })*
                 _ => {}
@@ -287,6 +291,24 @@ mod tests {
             image.pixel(0, 0).map(|p| p.to_string()).as_deref(),
             Some("7, 8")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn format_options_apply_to_each_value_of_a_pixel() -> TestResult {
+        let mixed = DynamicImage::from_channels(
+            DynamicImageChannel::new_vec(vec![-30966.662f32], NonZeroU32::MIN, NonZeroU32::MIN)?,
+            [DynamicImageChannel::new_vec(
+                vec![9u16],
+                NonZeroU32::MIN,
+                NonZeroU32::MIN,
+            )?],
+        );
+        let image = LoadedImage::new(mixed);
+        let pixel = image.pixel(0, 0).expect("Inside of the image");
+        assert_eq!(format!("{pixel:.2}"), "-30966.66, 9");
+        assert_eq!(format!("{pixel}"), "-30966.662, 9");
+        assert_eq!(format!("{pixel:>4.0}"), "-30967,    9");
         Ok(())
     }
 
