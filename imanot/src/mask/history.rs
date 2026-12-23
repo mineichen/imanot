@@ -1,6 +1,8 @@
 //! History is a stack of actions that can be aplied to Vec<SubGroups>.
 //! There is no undo on Vec<SubGroups>, but the original Vec<SubGroup> can be converted multiple times to get the Aggregated result.
 //! This way, a we don't need to implement undo, which would require additional infos in HistoryAction
+use std::collections::VecDeque;
+
 use imask::{ImaskSet, SortedRanges};
 
 use crate::{AffectedLayer, PixelArea};
@@ -155,22 +157,34 @@ impl HistoryAction {
     }
 }
 
+/// Why the masks changed, see [`DirtyAction`]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum DirtyReason {
+    Push,
+    Undo,
+    Redo,
+}
+
+/// A change of the masks, see [`MaskImage::pop_dirty`](crate::MaskImage::pop_dirty)
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct DirtyAction<'a> {
+    pub layer: AffectedLayer,
+    pub reason: DirtyReason,
+    /// What was pushed, undone or redone
+    pub action: &'a HistoryActionKind,
+}
+
+#[derive(Default)]
 pub struct History {
     actions: Vec<HistoryAction>,
     end: usize,
-    not_dirty_pos: Option<usize>,
-    undo_redo_layer: Option<AffectedLayer>,
-}
-
-impl Default for History {
-    fn default() -> Self {
-        Self {
-            actions: Default::default(),
-            end: Default::default(),
-            not_dirty_pos: Some(0),
-            undo_redo_layer: None,
-        }
-    }
+    /// Pending changes in the order they occurred. An undo is never behind a
+    /// push or redo, as it cancels that one instead of being added.
+    dirty: VecDeque<DirtyReason>,
+    /// Actions overwritten by a push while their undo was pending
+    removed: Vec<HistoryAction>,
+    /// The last one popped from `removed`, for the caller to borrow
+    popped: Option<HistoryAction>,
 }
 
 impl History {
@@ -183,25 +197,49 @@ impl History {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.not_dirty_pos != Some(self.end)
+        !self.dirty.is_empty()
     }
+
     pub fn take_dirty(&mut self) -> Option<AffectedLayer> {
-        if self.is_dirty() {
-            self.mark_not_dirty();
-            self.undo_redo_layer
-                .or_else(|| self.iter().next_back().map(|a| a.layer))
-        } else {
-            None
+        let mut last = None;
+        while let Some(dirty) = self.pop_dirty() {
+            last = Some(dirty.layer);
         }
+        last
+    }
+
+    /// See [`MaskImage::pop_dirty`](crate::MaskImage::pop_dirty)
+    pub fn pop_dirty(&mut self) -> Option<DirtyAction<'_>> {
+        let reason = self.dirty.pop_front()?;
+        let remaining = self.dirty.len();
+        let action = if let Some(removed) = self.removed.pop() {
+            self.popped.insert(removed)
+        } else if reason == DirtyReason::Undo {
+            &self.actions[self.end + remaining]
+        } else {
+            &self.actions[self.end - 1 - remaining]
+        };
+        Some(DirtyAction {
+            layer: action.layer,
+            reason,
+            action: &action.kind,
+        })
     }
 
     pub fn mark_not_dirty(&mut self) {
-        self.not_dirty_pos = Some(self.end);
+        self.dirty.clear();
+        self.removed.clear();
+    }
+
+    /// Number of pending undos whose action can still be redone
+    fn pending_undos(&self) -> usize {
+        match self.dirty.back() {
+            Some(DirtyReason::Undo) => self.dirty.len() - self.removed.len(),
+            _ => 0,
+        }
     }
 
     pub fn push(&mut self, new_action: HistoryAction) {
-        self.undo_redo_layer = None;
-
         let last_action = self.end.checked_sub(1).and_then(|i| self.actions.get(i));
         if let Some(i) = last_action
             && i.kind == HistoryActionKind::Reset
@@ -211,12 +249,9 @@ impl History {
             return;
         }
 
-        match &mut self.not_dirty_pos {
-            Some(pos) if *pos > self.end => {
-                self.not_dirty_pos = None;
-            }
-            _ => (),
-        }
+        let undone = self.end..self.end + self.pending_undos();
+        self.removed.splice(0..0, self.actions.drain(undone));
+        self.dirty.push_back(DirtyReason::Push);
 
         self.actions.truncate(self.end);
         self.actions.push(new_action);
@@ -229,16 +264,27 @@ impl History {
         while new_end < self.actions.len() && !self.actions[new_end].tracked {
             new_end += 1;
         }
+        for _ in self.end..new_end {
+            if self.pending_undos() > 0 {
+                self.dirty.pop_back();
+            } else {
+                self.dirty.push_back(DirtyReason::Redo);
+            }
+        }
         self.end = new_end;
-        self.undo_redo_layer = Some(self.actions[tracked_idx].layer);
         Some(&self.actions[tracked_idx])
     }
     pub fn undo(&mut self) -> Option<&HistoryAction> {
         let tracked_idx = (0..self.end).rev().find(|&i| self.actions[i].tracked)?;
-        let action = &self.actions[tracked_idx];
+        for _ in tracked_idx..self.end {
+            if let Some(DirtyReason::Push | DirtyReason::Redo) = self.dirty.back() {
+                self.dirty.pop_back();
+            } else {
+                self.dirty.push_back(DirtyReason::Undo);
+            }
+        }
         self.end = tracked_idx;
-        self.undo_redo_layer = Some(action.layer);
-        Some(action)
+        Some(&self.actions[tracked_idx])
     }
 }
 
@@ -411,6 +457,216 @@ mod tests {
         assert_eq!(history.take_dirty(), Some(AffectedLayer::Layer(1)));
         history.undo();
         assert_eq!(history.take_dirty(), Some(AffectedLayer::Layer(1)));
+    }
+
+    fn on_layer(action: HistoryAction, layer: usize) -> HistoryAction {
+        HistoryAction {
+            layer: AffectedLayer::Layer(layer),
+            ..action
+        }
+    }
+
+    fn dirty(action: &HistoryAction, reason: DirtyReason) -> DirtyAction<'_> {
+        DirtyAction {
+            layer: action.layer,
+            reason,
+            action: &action.kind,
+        }
+    }
+
+    /// Pops everything, which must be exactly `expected`
+    #[track_caller]
+    fn assert_pops(history: &mut History, expected: &[DirtyAction<'_>]) {
+        for dirty in expected {
+            assert_eq!(history.pop_dirty().as_ref(), Some(dirty));
+        }
+        assert_eq!(history.pop_dirty(), None);
+        assert!(!history.is_dirty());
+        assert!(history.removed.is_empty());
+    }
+
+    #[test]
+    fn pop_dirty_returns_every_change_in_order() {
+        use DirtyReason::{Push, Redo, Undo};
+
+        let [a, b, c] = [0, 1, 2].map(|i| on_layer(tracked_add(i), i.into()));
+        let mut history = History::default();
+        assert_pops(&mut history, &[]);
+
+        history.push(a.clone());
+        history.push(b.clone());
+        assert_pops(&mut history, &[dirty(&a, Push), dirty(&b, Push)]);
+
+        history.undo();
+        history.undo();
+        assert_eq!(history.undo(), None, "Nothing to undo");
+        assert_pops(&mut history, &[dirty(&b, Undo), dirty(&a, Undo)]);
+
+        history.redo();
+        history.redo();
+        assert_eq!(history.redo(), None, "Nothing to redo");
+        assert_pops(&mut history, &[dirty(&a, Redo), dirty(&b, Redo)]);
+
+        history.undo();
+        // Overwrites `b`, its undo is still returned with all details
+        history.push(c.clone());
+        assert_pops(&mut history, &[dirty(&b, Undo), dirty(&c, Push)]);
+    }
+
+    #[test]
+    fn pop_dirty_returns_actions_overwritten_by_several_pushes() {
+        use DirtyReason::{Push, Undo};
+
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| on_layer(tracked_add(i), i.into()));
+        let mut history = History::default();
+        history.push(a.clone());
+        history.push(b.clone());
+        history.mark_not_dirty();
+
+        history.undo();
+        history.push(c); // Overwrites `b`
+        history.undo();
+        history.undo();
+        history.push(d.clone()); // Overwrites `a` and `c`, which was never popped
+        assert_eq!(history.iter().collect::<Vec<_>>(), [&d]);
+        assert_pops(
+            &mut history,
+            &[dirty(&b, Undo), dirty(&a, Undo), dirty(&d, Push)],
+        );
+    }
+
+    /// E.g. dragging a selection over several layers
+    #[test]
+    fn pop_dirty_returns_all_actions_of_a_group() {
+        use DirtyReason::{Redo, Undo};
+
+        let a = on_layer(tracked_add(0), 0);
+        let b = on_layer(untracked_add(1), 1);
+        let c = on_layer(untracked_add(2), 2);
+        let mut history = History::default();
+        history.push(a.clone());
+        history.push(b.clone());
+        history.push(c.clone());
+        history.mark_not_dirty();
+
+        history.undo();
+        assert_pops(
+            &mut history,
+            &[dirty(&c, Undo), dirty(&b, Undo), dirty(&a, Undo)],
+        );
+        history.redo();
+        assert_pops(
+            &mut history,
+            &[dirty(&a, Redo), dirty(&b, Redo), dirty(&c, Redo)],
+        );
+    }
+
+    #[test]
+    fn dirty_until_everything_is_popped() {
+        use DirtyReason::{Push, Undo};
+
+        let [a, b] = [0, 1].map(|i| on_layer(tracked_add(i), i.into()));
+        let mut history = History::default();
+        history.push(a.clone());
+        history.push(b);
+
+        assert_eq!(history.pop_dirty(), Some(dirty(&a, Push)));
+        assert!(history.is_dirty());
+
+        // Back where it was before `a`, but that one was already popped
+        history.undo();
+        history.undo();
+        assert!(history.is_dirty());
+        assert_pops(&mut history, &[dirty(&a, Undo)]);
+    }
+
+    #[test]
+    fn undo_and_redo_cancel_each_other() {
+        use DirtyReason::{Push, Redo, Undo};
+
+        let a = on_layer(tracked_add(0), 0);
+        let b = on_layer(tracked_add(1), 1);
+        let b2 = on_layer(untracked_add(2), 2);
+        let mut history = History::default();
+        history.push(a.clone());
+        history.push(b.clone());
+        history.push(b2.clone());
+
+        // The redo is what applied them in the end
+        history.undo();
+        history.redo();
+        assert_pops(
+            &mut history,
+            &[dirty(&a, Push), dirty(&b, Redo), dirty(&b2, Redo)],
+        );
+
+        history.undo();
+        history.undo();
+        history.redo();
+        assert_pops(&mut history, &[dirty(&b2, Undo), dirty(&b, Undo)]);
+
+        history.redo();
+        history.undo();
+        assert!(!history.is_dirty());
+        assert_pops(&mut history, &[]);
+
+        history.push(tracked_add(3));
+        history.undo();
+        assert!(!history.is_dirty());
+        assert_pops(&mut history, &[]);
+    }
+
+    #[test]
+    fn not_dirty_once_the_rest_is_cancelled() {
+        use DirtyReason::{Redo, Undo};
+
+        let [a, b] = [0, 1].map(|i| on_layer(tracked_add(i), i.into()));
+        let mut history = History::default();
+        history.push(a);
+        history.push(b.clone());
+        history.mark_not_dirty();
+
+        history.undo();
+        history.undo();
+        assert_eq!(history.pop_dirty(), Some(dirty(&b, Undo)));
+        assert!(history.is_dirty());
+        history.redo();
+        assert!(!history.is_dirty());
+        assert_pops(&mut history, &[]);
+
+        // The undo was already popped, so its redo is no longer hidden
+        history.redo();
+        assert_pops(&mut history, &[dirty(&b, Redo)]);
+    }
+
+    #[test]
+    fn changes_are_forgotten_once_not_dirty() {
+        let mut history = History::default();
+        history.push(tracked_add(0));
+        history.mark_not_dirty();
+        assert_pops(&mut history, &[]);
+
+        history.push(tracked_add(1));
+        assert_eq!(history.take_dirty(), Some(AffectedLayer::Unspecified));
+        assert_pops(&mut history, &[]);
+    }
+
+    #[test]
+    fn dropped_reset_is_no_change() {
+        let reset = HistoryAction {
+            kind: HistoryActionKind::Reset,
+            layer: AffectedLayer::Layer(0),
+            tracked: true,
+        };
+        let add = on_layer(tracked_add(0), 1);
+        let mut history = History::default();
+        history.push(reset.clone());
+        history.push(add.clone());
+        history.mark_not_dirty();
+
+        history.undo();
+        history.push(reset);
+        assert_pops(&mut history, &[dirty(&add, DirtyReason::Undo)]);
     }
 
     fn untracked_add_area(x: u16, y: u16) -> HistoryAction {

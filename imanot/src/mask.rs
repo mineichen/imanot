@@ -184,8 +184,21 @@ impl MaskImage {
         self.history.mark_not_dirty();
     }
 
+    /// Marks the masks as not dirty and returns the layers affected by the
+    /// most recent change, or `None` if they weren't dirty. Use
+    /// [`Self::pop_dirty`] to get all changes with their details.
+    #[deprecated = "Use pop_dirty, doing everything step-by-step"]
     pub fn take_dirty(&mut self) -> Option<AffectedLayer> {
         self.history.take_dirty()
+    }
+
+    /// Returns the next change to get from the masks last seen (by this,
+    /// [`Self::take_dirty`] or [`Self::mark_not_dirty`]) to the current ones,
+    /// until they are not dirty anymore.
+    ///
+    /// Changes undone (or redone) again before they were popped are skipped.
+    pub fn pop_dirty(&mut self) -> Option<DirtyAction<'_>> {
+        self.history.pop_dirty()
     }
 
     /// The currently applied (tip) history action, or `None` if history is
@@ -609,6 +622,35 @@ mod tests {
         assert!(AffectedLayer::Range(2, None).affects(2));
         assert!(AffectedLayer::Range(2, None).affects(100));
         assert!(!AffectedLayer::Range(2, None).affects(1));
+    }
+
+    /// The masks are accessible again once done with the popped change
+    #[test]
+    fn pop_dirty_allows_reading_the_masks_in_between() {
+        let mut masks = mask_10(Vec::new());
+        for layer in 0..2 {
+            masks
+                .on_layer(AffectedLayer::Layer(layer))
+                .add(SortedRanges::from(Span::new(1..3, 0)));
+        }
+
+        let mut popped = Vec::new();
+        while let Some(DirtyAction {
+            layer,
+            reason,
+            action,
+        }) = masks.pop_dirty()
+        {
+            assert!(matches!(action, HistoryActionKind::Add(_)));
+            popped.push((layer, reason, masks.subgroups_stack().iter().count()));
+        }
+        assert_eq!(
+            popped,
+            [
+                (AffectedLayer::Layer(0), DirtyReason::Push, 2),
+                (AffectedLayer::Layer(1), DirtyReason::Push, 2)
+            ]
+        );
     }
 
     #[test]
